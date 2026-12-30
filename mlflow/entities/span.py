@@ -5,7 +5,7 @@ import json
 import logging
 from dataclasses import dataclass
 from functools import cached_property
-from typing import Any, NoReturn, Union
+from typing import TYPE_CHECKING, Any, NoReturn, Union
 
 from opentelemetry.proto.resource.v1.resource_pb2 import Resource as OTelProtoResource
 from opentelemetry.proto.trace.v1.trace_pb2 import Span as OTelProtoSpan
@@ -54,6 +54,9 @@ from mlflow.tracing.utils.otlp import (
     _set_otel_proto_anyvalue,
 )
 from mlflow.tracing.utils.processor import apply_span_processors
+
+if TYPE_CHECKING:
+    from mlflow.tracing.utils.deduplication import DeduplicationState
 
 _logger = logging.getLogger(__name__)
 
@@ -910,6 +913,8 @@ class LiveSpan(Span):
         self._active_inline_media_budget: _InlineMediaBudget | None = None
         # Unity Catalog Volumes that references in each attribute key (inputs, outputs) point to.
         self._referenced_volumes: dict[str, set[str]] = {}
+        # Set on autologged spans that deduplicate their content.
+        self._deduplication: "DeduplicationState | None" = None
         self._attributes = _SpanAttributesRegistry(otel_span)
         self._attributes.set(SpanAttributeKey.REQUEST_ID, trace_id)
         self._attributes.set(SpanAttributeKey.SPAN_TYPE, span_type)
@@ -1647,6 +1652,10 @@ class LiveSpan(Span):
 
             # Apply span processors
             apply_span_processors(self)
+
+            # After the processors, so that masked content is what gets compared and recorded.
+            if self._deduplication:
+                self._deduplication.reference_repeated_content(self)
 
             self._span.end(end_time=end_time_ns)
 

@@ -129,6 +129,9 @@ class SpanAttributeKey:
     DESCRIPTION = "mlflow.spanDescription"
     START_TIME_NS = "mlflow.spanStartTimeNs"
     CHAT_TOOLS = "mlflow.chat.tools"
+    # Number of messages of earlier turns that were removed from the inputs and outputs of the
+    # span by `mlflow.tracing.configure(deduplication="max")`.
+    REMOVED_MESSAGE_COUNT = "mlflow.spanRemovedMessageCount"
     # This attribute is used to store token usage information from LLM responses.
     # Stored in {"input_tokens": int, "output_tokens": int, "total_tokens": int,
     #   "cache_read_input_tokens"?: int, "cache_creation_input_tokens"?: int,

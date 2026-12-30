@@ -1,6 +1,7 @@
 import pytest
 
 import mlflow
+from mlflow.exceptions import MlflowException
 from mlflow.tracing.config import TracingConfig, get_config
 
 
@@ -12,6 +13,7 @@ def reset_tracing_config():
 def test_tracing_config_default_values():
     config = TracingConfig()
     assert config.span_processors == []
+    assert config.deduplication == "off"
 
 
 def test_configure():
@@ -112,3 +114,34 @@ def test_context_manager_with_non_copyable_callable():
 
     # Config should be restored
     assert get_config().span_processors == [lambda_filter]
+
+
+def test_configure_deduplication():
+    assert get_config().deduplication == "off"
+
+    mlflow.tracing.configure(deduplication="medium")
+    assert get_config().deduplication == "medium"
+
+    mlflow.tracing.configure(span_processors=[])
+    assert get_config().deduplication == "medium"
+
+    with mlflow.tracing.configure(deduplication="max"):
+        assert get_config().deduplication == "max"
+    assert get_config().deduplication == "medium"
+
+    mlflow.tracing.reset()
+    assert get_config().deduplication == "off"
+
+
+@pytest.mark.parametrize("value", ["", "MAX", "on", True, 1])
+def test_configure_invalid_deduplication_changes_nothing(value):
+    def dummy_filter(span):
+        pass
+
+    mlflow.tracing.configure(deduplication="medium")
+
+    with pytest.raises(MlflowException, match="`deduplication` must be one of off, medium, max"):
+        mlflow.tracing.configure(span_processors=[dummy_filter], deduplication=value)
+
+    assert get_config().deduplication == "medium"
+    assert get_config().span_processors == []

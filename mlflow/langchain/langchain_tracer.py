@@ -40,6 +40,7 @@ from mlflow.tracing.utils import (
     maybe_set_prediction_context,
     set_span_chat_tools,
 )
+from mlflow.tracing.utils.deduplication import attach_deduplication, deduplicate_tool_definitions
 from mlflow.tracing.utils.token import SpanWithToken
 from mlflow.types.chat import ChatTool, FunctionToolDefinition
 from mlflow.utils.autologging_utils import ExceptionSafeAbstractClass
@@ -208,6 +209,12 @@ class MlflowLangchainTracer(BaseCallbackHandler, metaclass=ExceptionSafeAbstract
                 _logger.debug("No Op span was created, the trace will not be recorded.")
                 if parent_span is None:
                     self._dropped_root_span_parents[str(run_id)] = start_context_span
+            else:
+                parent_lc_span = self._get_span_by_run_id(parent_run_id) if parent_run_id else None
+                # A parent dropped by the sampler can't pass anything on.
+                if isinstance(parent_lc_span, NoOpSpan):
+                    parent_lc_span = None
+                attach_deduplication(span, parent_lc_span, inputs)
 
         # Attach the span to the current context to mark it "active"
         token = set_span_in_context(span) if _should_attach_span_to_context.get() else None
@@ -339,6 +346,8 @@ class MlflowLangchainTracer(BaseCallbackHandler, metaclass=ExceptionSafeAbstract
         """Close MLflow Span (or Trace if it is root component)"""
         try:
             with maybe_set_prediction_context(self._prediction_context):
+                if deduplication := getattr(span, "_deduplication", None):
+                    outputs = deduplication.trim_earlier_turns(span, outputs)
                 span.end(
                     outputs=outputs,
                     attributes=attributes,
@@ -443,6 +452,8 @@ class MlflowLangchainTracer(BaseCallbackHandler, metaclass=ExceptionSafeAbstract
 
         if tools := self._extract_tool_definitions(kwargs):
             set_span_chat_tools(span, tools)
+            if getattr(span, "_deduplication", None):
+                deduplicate_tool_definitions(span, kwargs["invocation_params"])
 
         self._extract_and_set_model_name(span, kwargs)
 
@@ -481,6 +492,8 @@ class MlflowLangchainTracer(BaseCallbackHandler, metaclass=ExceptionSafeAbstract
 
         if tools := self._extract_tool_definitions(kwargs):
             set_span_chat_tools(span, tools)
+            if getattr(span, "_deduplication", None):
+                deduplicate_tool_definitions(span, kwargs["invocation_params"])
 
         self._extract_and_set_model_name(span, kwargs)
 

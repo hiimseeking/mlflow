@@ -2,7 +2,7 @@ import contextlib
 import logging
 import threading
 from dataclasses import dataclass, field
-from typing import Generator, NamedTuple, Sequence
+from typing import TYPE_CHECKING, Generator, NamedTuple, Sequence
 from weakref import WeakKeyDictionary
 
 from opentelemetry.sdk.trace import ReadableSpan
@@ -17,6 +17,9 @@ from mlflow.tracing.utils.prompt import update_linked_prompts_tag
 from mlflow.tracing.utils.timeout import get_trace_cache_with_timeout
 from mlflow.tracing.utils.truncation import set_request_response_preview
 from mlflow.utils.workspace_context import get_request_workspace
+
+if TYPE_CHECKING:
+    from mlflow.tracing.utils.deduplication import DeduplicationState
 
 _logger = logging.getLogger(__name__)
 
@@ -55,6 +58,8 @@ class _Trace:
     remote_context_count: int = 0
     # Request that each span in a remote trace belongs to, keyed by span ID.
     remote_requests: dict[str, RemoteRequest] = field(default_factory=dict)
+    # Set if the autologged spans of the trace deduplicate their content.
+    deduplication: "DeduplicationState | None" = None
 
     def to_mlflow_trace(self) -> Trace:
         trace_data = TraceData()

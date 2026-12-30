@@ -171,6 +171,32 @@ mlflow.tracing.configure(span_processors=[filter_retrieval_output])
 
 Refer to the [Redacting Sensitive Data Safe](/genai/tracing/observe-with-traces/masking) guide for more details about the hook API and examples.
 
+#### Deduplicating repeated messages in LangChain and LangGraph traces
+
+Autologged agent traces repeat the system prompt and the conversation history in every span and in every turn, so the storage used by a session grows quadratically with its length. The `deduplication` option of <APILink fn="mlflow.tracing.configure">`mlflow.tracing.configure`</APILink> reduces this:
+
+```python
+import mlflow
+
+mlflow.tracing.configure(deduplication="medium")
+```
+
+| Value             | Behavior                                                                                                                             |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `"off"` (default) | Spans record their inputs and outputs in full.                                                                                       |
+| `"medium"`        | Message content longer than 500 characters is recorded in full in one span of a trace. Other spans refer to that span by its ID.     |
+| `"max"`           | In addition to `"medium"`, messages of earlier turns are removed from the traces of a session, identified by `mlflow.trace.session`. |
+
+The root span of a trace, and the outputs of model, tool and retriever spans, are never replaced with references. The option only applies to spans created by LangChain and LangGraph autologging; other integrations and manually created spans are unaffected. Span processors run before the replacement, so they see the full text. Code that reads the exported trace, such as a custom scorer, sees the reference in the other spans.
+
+With `"max"`, a trace holds only what its turn added to the conversation, and the number of removed messages is recorded in the `mlflow.spanRemovedMessageCount` span attribute. Traces without a session ID (set from the LangGraph `thread_id`) are treated as in `"medium"`.
+
+:::warning
+
+`"max"` permanently drops history from later traces. If an earlier trace of a session is sampled out, fails to export or is deleted, its messages can't be recovered from the later ones. An earlier turn is recognized by its position, so other messages that a prompt places before the question and its history, such as few-shot examples written as user and assistant messages, are removed too. Use `"medium"` if each trace must be understandable on its own.
+
+:::
+
 ### Q. Can I log traces to different experiments from a single application?
 
 Yes, you can log traces to different experiments from a single application. By default, MLflow logs traces to the current active experiment set via either the `mlflow.set_experiment` API or the `MLFLOW_EXPERIMENT_ID` environment variable.
