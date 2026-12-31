@@ -58,7 +58,7 @@ class _Trace:
     remote_context_count: int = 0
     # Request that each span in a remote trace belongs to, keyed by span ID.
     remote_requests: dict[str, RemoteRequest] = field(default_factory=dict)
-    # Set if the autologged spans of the trace deduplicate their content.
+    # Set by the first autologged span of the trace, to deduplicate the content of its spans.
     deduplication: "DeduplicationState | None" = None
 
     def to_mlflow_trace(self) -> Trace:

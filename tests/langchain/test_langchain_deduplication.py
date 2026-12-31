@@ -1,31 +1,41 @@
 import asyncio
+import base64
 import gc
 import hashlib
 import json
 import re
+import uuid
 import weakref
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any
+from typing import Annotated, Any
 from unittest import mock
 
+import pydantic
 import pytest
 from langchain.agents import create_agent
 from langchain.agents.middleware import SummarizationMiddleware
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
+from langchain_core.runnables.config import var_child_runnable_config
 from langchain_core.tools import tool
 from langchain_core.utils.function_calling import convert_to_openai_tool
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import START, StateGraph
+from langgraph.graph.message import add_messages
 
 import mlflow
-from mlflow.entities import SpanStatusCode, SpanType
-from mlflow.environment_variables import MLFLOW_TRACE_SAMPLING_RATIO
+from mlflow.entities import LiveSpan, SpanStatusCode, SpanType
+from mlflow.environment_variables import (
+    MLFLOW_TRACE_MAX_ATTACHMENT_SIZE,
+    MLFLOW_TRACE_SAMPLING_RATIO,
+)
 from mlflow.genai.utils.trace_utils import extract_request_from_trace, extract_response_from_trace
-from mlflow.tracing.constant import SpanAttributeKey
+from mlflow.langchain.langchain_tracer import MlflowLangchainTracer
+from mlflow.tracing.constant import SpanAttributeKey, TraceMetadataKey
 from mlflow.tracing.trace_manager import InMemoryTraceManager
 from mlflow.tracing.utils import deduplication as deduplication_module
-from mlflow.tracing.utils.deduplication import DeduplicationState
+from mlflow.tracing.utils.deduplication import DeduplicationState, SpanDeduplication
 
 from tests.tracing.helper import get_traces
 
@@ -534,8 +544,9 @@ def test_agent_error():
 @pytest.mark.parametrize(
     "failing",
     [
-        (DeduplicationState, "_reference_content"),
-        (DeduplicationState, "_trim"),
+        (DeduplicationState, "_reference"),
+        (SpanDeduplication, "_trim_recorded"),
+        (deduplication_module, "_drop_earlier_turns"),
         (deduplication_module, "_get_new_messages"),
         (deduplication_module, "set_span_chat_tools"),
     ],
@@ -561,11 +572,14 @@ def test_failure_keeps_the_full_span(failing):
     assert len(trace.data.spans) == len(off.data.spans)
     assert all(span.end_time_ns for span in trace.data.spans)
     _assert_references_resolve(trace)
-    if name == "_reference_content":
+    if name == "_reference":
         assert not any(_REFERENCE.fullmatch(s) for s in _content_strings(trace))
-    elif name in ("_trim", "_get_new_messages"):
+    elif name in ("_drop_earlier_turns", "_get_new_messages"):
         assert set(_removed_counts(trace)) == {None}
         assert any(s.startswith("QUESTION01") for s in _content_strings(trace))
+    elif name == "_trim_recorded":
+        # What was trimmed before being set on the spans stays trimmed.
+        assert any(_removed_counts(trace)) is False
     else:
         for span in trace.search_spans(span_type=SpanType.CHAT_MODEL):
             assert "tools" in span.attributes["invocation_params"]
@@ -643,3 +657,327 @@ def test_evaluation_reads_the_same_text_in_every_mode():
     assert extracted["medium"] == extracted["off"]
     assert extracted["max"] == extracted["off"]
     assert [request for request, _ in extracted["off"]] == [_question(i) for i in (1, 2, 3)]
+
+
+def _data_uri(turn):
+    return f"data:image/png;base64,{base64.b64encode(str(turn).encode() * 300).decode()}"
+
+
+def _image_message(turn):
+    image = {"type": "image_url", "image_url": {"url": _data_uri(turn)}}
+    return [{"type": "text", "text": f"LOOK{turn:02}"}, image]
+
+
+@pytest.fixture
+def uc_inline_media(monkeypatch):
+    # Unity Catalog traces keep media inline, up to a budget per span, which is set to fit the
+    # image of the current turn in the inputs and in the outputs.
+    monkeypatch.setattr("mlflow.entities.span._UC_INLINE_MEDIA_BUDGET_BYTES", 700)
+    with mock.patch.object(LiveSpan, "_is_uc_trace", return_value=True) as is_uc_trace:
+        yield
+    is_uc_trace.assert_called()
+
+
+def _ask_with_media(agent, history, content):
+    """Ask as a caller that keeps the history itself, or with a checkpointer if it is None."""
+    message = HumanMessage(content)
+    result = agent.invoke(
+        {"messages": [message] if history is None else [*history, message]}, _config()
+    )
+    if history is not None:
+        history[:] = result["messages"]
+
+
+@pytest.mark.usefixtures("uc_inline_media")
+@pytest.mark.parametrize("stateless", [False, True])
+def test_media_of_earlier_turns_does_not_use_the_inline_media_budget(stateless):
+    mlflow.tracing.configure(deduplication="max")
+    agent = _create_agent(checkpointer=not stateless)
+    history = [] if stateless else None
+    for turn in range(1, 4):
+        _ask_with_media(agent, history, _image_message(turn))
+
+        trace = _last_trace()
+        recorded = _content_strings(trace)
+        assert not any(s.startswith("[Attachment not stored") for s in recorded)
+        metadata = trace.info.trace_metadata
+        assert TraceMetadataKey.INLINE_MEDIA_DROPPED_COUNT not in metadata
+        assert int(metadata[TraceMetadataKey.INLINE_MEDIA_COUNT]) == recorded.count(_data_uri(turn))
+
+
+@pytest.mark.parametrize("stateless", [False, True])
+def test_oversized_media_of_an_earlier_turn_does_not_fail_later_spans(monkeypatch, stateless):
+    monkeypatch.setenv(MLFLOW_TRACE_MAX_ATTACHMENT_SIZE.name, "100")
+    mlflow.tracing.configure(deduplication="max")
+    agent = _create_agent(checkpointer=not stateless)
+    history = [] if stateless else None
+    _ask_with_media(agent, history, _image_message(1))
+    _ask_with_media(agent, history, _question(2))
+
+    trace = _last_trace()
+    assert {s.status.status_code for s in trace.data.spans} == {SpanStatusCode.OK}
+    assert not any("Attachment too large" in s for s in _content_strings(trace))
+    assert not any(span.events for span in trace.data.spans)
+
+
+class _PydanticState(pydantic.BaseModel):
+    """Node inputs of this state are objects, which can only be trimmed once recorded."""
+
+    messages: Annotated[list[AnyMessage], add_messages]
+
+
+def _create_pydantic_state_graph():
+    def answer(state: _PydanticState):
+        turn = sum(m.type == "human" for m in state.messages)
+        return {"messages": [AIMessage(f"ANSWER{turn:02}")]}
+
+    graph = StateGraph(_PydanticState)
+    graph.add_node("answer", answer)
+    graph.add_edge(START, "answer")
+    return graph.compile(checkpointer=InMemorySaver())
+
+
+def test_custom_state_is_trimmed_once_recorded():
+    mlflow.tracing.configure(deduplication="max")
+    graph = _create_pydantic_state_graph()
+    for turn in range(1, 4):
+        _ask(graph, f"QUESTION{turn:02}")
+
+    trace = _last_trace()
+    assert not any("QUESTION01" in s or "QUESTION02" in s for s in _content_strings(trace))
+    node = trace.search_spans(name="answer")[0]
+    assert [m["content"] for m in node.inputs["messages"]] == ["QUESTION03"]
+    assert node.attributes[SpanAttributeKey.REMOVED_MESSAGE_COUNT] == 4
+
+
+@pytest.mark.parametrize("budget", [400, 100_000])
+def test_inline_media_counts_match_what_is_left_in_trimmed_spans(
+    monkeypatch, uc_inline_media, budget
+):
+    monkeypatch.setattr("mlflow.entities.span._UC_INLINE_MEDIA_BUDGET_BYTES", budget)
+    mlflow.tracing.configure(deduplication="max")
+    graph = _create_pydantic_state_graph()
+    for turn in range(1, 4):
+        _ask(graph, _image_message(turn))
+
+    trace = _last_trace()
+    recorded = _content_strings(trace)
+    metadata = trace.info.trace_metadata
+    assert recorded.count(_data_uri(1)) == recorded.count(_data_uri(2)) == 0
+    kept = int(metadata.get(TraceMetadataKey.INLINE_MEDIA_COUNT, 0))
+    dropped = int(metadata.get(TraceMetadataKey.INLINE_MEDIA_DROPPED_COUNT, 0))
+    assert kept == recorded.count(_data_uri(3))
+    assert dropped == sum(s.startswith("[Attachment not stored") for s in recorded)
+    # With the small budget, the node inputs had already dropped the last image.
+    assert (dropped > 0) == (budget == 400)
+
+
+def test_media_that_only_removed_messages_refer_to_is_not_uploaded():
+    attachment_counts = {}
+
+    def count_attachments(span):
+        attachment_counts[span.name] = len(span._attachments)
+
+    mlflow.tracing.configure(deduplication="max", span_processors=[count_attachments])
+    graph = _create_pydantic_state_graph()
+    for turn in range(1, 4):
+        _ask(graph, _image_message(turn))
+
+    # The node inputs were recorded with all the images before they could be trimmed.
+    assert attachment_counts["answer"] == 1
+
+
+def test_inputs_set_again_when_a_run_ends_are_trimmed(monkeypatch):
+    monkeypatch.setenv(MLFLOW_TRACE_MAX_ATTACHMENT_SIZE.name, "100")
+    mlflow.tracing.configure(deduplication="max")
+    handler = MlflowLangchainTracer()
+    run_id = uuid.uuid4()
+    history = [("user", _image_message(1)), ("ai", "OLD ANSWER"), ("user", "NEW")]
+
+    handler.on_chain_start(
+        {}, {"messages": history}, run_id=run_id, metadata={"thread_id": "thread"}
+    )
+    handler.on_chain_end({}, run_id=run_id, inputs={"messages": history})
+
+    root = _root(_last_trace())
+    # Recording the oversized image would have added an exception event.
+    assert not root.events
+    assert root.inputs == {"messages": [["user", "NEW"]]}
+    # Not counted again for having been set twice.
+    assert root.attributes[SpanAttributeKey.REMOVED_MESSAGE_COUNT] == 2
+
+
+def test_max_does_not_modify_the_messages_of_the_caller():
+    mlflow.tracing.configure(deduplication="max")
+    agent = _create_agent(checkpointer=False)
+    history = [
+        HumanMessage("OLD", id="1"),
+        AIMessage("OLD ANSWER", id="2"),
+        HumanMessage("NEW", id="3"),
+    ]
+    inputs = {"messages": list(history)}
+    snapshot = [m.model_dump() for m in history]
+    result = agent.invoke(inputs, _config())
+
+    assert not any(s.startswith("OLD") for s in _content_strings(_last_trace()))
+    assert inputs["messages"] == history
+    assert [m.model_dump() for m in history] == snapshot
+    assert [m.content for m in result["messages"][:3]] == ["OLD", "OLD ANSWER", "NEW"]
+
+
+def test_each_run_of_a_trace_has_its_own_turn():
+    mlflow.tracing.configure(deduplication="max")
+    first = _create_agent()
+    second = _create_agent()
+
+    @mlflow.trace
+    def chat(turn):
+        _ask(first, f"FIRST{turn:02}", "first")
+        _ask(second, f"SECOND{turn:02}", "second")
+
+    for turn in range(1, 4):
+        chat(turn)
+
+    recorded = _content_strings(_last_trace())
+    assert {s for s in recorded if re.fullmatch(r"(FIRST|SECOND)\d\d", s)} == {
+        "FIRST03",
+        "SECOND03",
+    }
+
+
+def test_agent_history_is_trimmed_after_another_run_in_the_trace():
+    mlflow.tracing.configure(deduplication="max")
+    agent = _create_agent()
+
+    @mlflow.trace
+    def chat(turn):
+        _FakeAgentModel().invoke([("system", "classify"), ("user", _question(turn))])
+        _ask(agent, _question(turn))
+
+    for turn in range(1, 3):
+        chat(turn)
+
+    trace = _last_trace()
+    assert any(_removed_counts(trace))
+    assert not any("QUESTION01" in s for s in _content_strings(trace))
+
+
+@pytest.mark.parametrize("mode", ["medium", "max"])
+def test_subagent_without_the_callbacks_keeps_what_it_is_given(mode):
+    subagent = create_agent(_FakeAgentModel(), [search])
+
+    @tool
+    def delegate(query: str) -> str:
+        """Delegate to a subagent."""
+        messages = [("user", "EARLIER"), ("ai", "REPLY"), ("user", "the question")]
+        # LangChain forwards the callbacks to nested runs through this variable.
+        token = var_child_runnable_config.set(None)
+        try:
+            result = subagent.invoke({"messages": messages})
+        finally:
+            var_child_runnable_config.reset(token)
+        return result["messages"][-1].content
+
+    class _Supervisor(_FakeAgentModel):
+        def _generate(self, messages, *args, **kwargs):
+            result = super()._generate(messages, *args, **kwargs)
+            if calls := result.generations[0].message.tool_calls:
+                calls[0]["name"] = "delegate"
+            return result
+
+    mlflow.tracing.configure(deduplication=mode)
+    _ask(_create_agent(_Supervisor(), [delegate]), "the question")
+
+    chat_spans = _last_trace().search_spans(span_type=SpanType.CHAT_MODEL)
+    subagent_inputs = [
+        [m["content"] for m in span.inputs["messages"][:3]]
+        for span in chat_spans
+        if span.inputs["messages"][0]["role"] != "system"
+    ]
+    assert subagent_inputs == [["EARLIER", "REPLY", "the question"]] * 2
+
+
+def test_off_stays_for_the_runs_that_start_later_in_the_trace():
+    agent = _create_agent()
+
+    @mlflow.trace
+    def chat():
+        _ask(agent, _question(1), "first")
+        mlflow.tracing.configure(deduplication="max")
+        _ask(agent, _question(2), "second")
+
+    chat()
+
+    trace = _last_trace()
+    assert _assert_references_resolve(trace) == 0
+    assert set(_removed_counts(trace)) == {None}
+    for span in trace.search_spans(span_type=SpanType.CHAT_MODEL):
+        assert "tools" in span.attributes["invocation_params"]
+
+
+@pytest.mark.parametrize(
+    "raw_tools",
+    [
+        # OpenAI-shaped, but not a valid `ChatTool`.
+        [
+            {
+                "type": "function",
+                "function": {
+                    "name": "search",
+                    "parameters": {"type": "object", "properties": {"q": {"type": "nope"}}},
+                },
+            }
+        ],
+        # A built-in tool along with a function.
+        [{"type": "web_search_preview"}, {"type": "function", "function": {"name": "search"}}],
+    ],
+)
+def test_tool_definitions_that_cannot_be_moved_are_recorded_as_without_deduplication(raw_tools):
+    recorded = {}
+    for mode in ["off", "max"]:
+        mlflow.tracing.configure(deduplication=mode)
+        with mock.patch.object(deduplication_module._logger, "warning") as warning:
+            _ask(_create_agent(_FakeAgentModel(raw_tools=raw_tools)), "hi", mode)
+        warning.assert_not_called()
+        span = _last_trace().search_spans(span_type=SpanType.CHAT_MODEL)[0]
+        recorded[mode] = (
+            span.attributes["invocation_params"]["tools"],
+            span.attributes.get(SpanAttributeKey.CHAT_TOOLS),
+        )
+
+    assert recorded["max"] == recorded["off"]
+
+
+def test_tool_definitions_are_written_once():
+    mlflow.tracing.configure(deduplication="medium")
+
+    with (
+        mock.patch.object(
+            deduplication_module,
+            "set_span_chat_tools",
+            wraps=deduplication_module.set_span_chat_tools,
+        ) as moved,
+        mock.patch("mlflow.langchain.langchain_tracer.set_span_chat_tools") as usual,
+    ):
+        _ask(_create_agent(), "hi")
+
+    assert moved.call_count == len(_last_trace().search_spans(span_type=SpanType.CHAT_MODEL))
+    usual.assert_not_called()
+
+
+def test_turns_with_only_media_are_not_trimmed_around_a_summarization():
+    class _FakeSummarizer(_FakeAgentModel):
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            return ChatResult(generations=[ChatGeneration(message=AIMessage("SUMMARY"))])
+
+    mlflow.tracing.configure(deduplication="max")
+    middleware = SummarizationMiddleware(
+        model=_FakeSummarizer(), trigger=("messages", 5), keep=("messages", 2)
+    )
+    agent = _create_agent(middleware=[middleware])
+
+    for turn in range(1, 4):
+        image = {"type": "image_url", "image_url": {"url": _data_uri(turn)}}
+        _ask(agent, [image])
+
+        assert set(_removed_counts(_last_trace())) == {None}

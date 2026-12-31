@@ -26,6 +26,7 @@ from mlflow.entities import LiveSpan, SpanEvent, SpanStatus, SpanStatusCode, Spa
 from mlflow.entities.span import NO_OP_SPAN_TRACE_ID, NoOpSpan
 from mlflow.exceptions import MlflowException
 from mlflow.langchain.utils.chat import convert_lc_message_to_chat_message, parse_token_usage
+from mlflow.tracing.config import get_config
 from mlflow.tracing.constant import SpanAttributeKey, TraceMetadataKey
 from mlflow.tracing.fluent import start_span_no_context
 from mlflow.tracing.provider import (
@@ -40,7 +41,7 @@ from mlflow.tracing.utils import (
     maybe_set_prediction_context,
     set_span_chat_tools,
 )
-from mlflow.tracing.utils.deduplication import attach_deduplication, deduplicate_tool_definitions
+from mlflow.tracing.utils.deduplication import attach_deduplication, record_tool_definitions_once
 from mlflow.tracing.utils.token import SpanWithToken
 from mlflow.types.chat import ChatTool, FunctionToolDefinition
 from mlflow.utils.autologging_utils import ExceptionSafeAbstractClass
@@ -183,6 +184,7 @@ class MlflowLangchainTracer(BaseCallbackHandler, metaclass=ExceptionSafeAbstract
         run_id: UUID,
         inputs: str | dict[str, Any] | None = None,
         attributes: dict[str, Any] | None = None,
+        session_id: str | None = None,
     ) -> LiveSpan:
         """Start MLflow Span (or Trace if it is root component)"""
         serialized_attributes = self._serialize_invocation_params(attributes)
@@ -190,6 +192,13 @@ class MlflowLangchainTracer(BaseCallbackHandler, metaclass=ExceptionSafeAbstract
             self._prediction_context.dependencies_schemas if self._prediction_context else None
         )
         parent_span = self._get_parent_span(parent_run_id)
+        parent_run_span = self._get_span_by_run_id(parent_run_id) if parent_run_id else None
+        # Deduplication may remove content from the inputs, so they are set after the span knows
+        # whether it does.
+        defer_inputs = (
+            getattr(parent_run_span, "_deduplication", None) is not None
+            or get_config().deduplication == "max"
+        )
         with (
             maybe_set_prediction_context(self._prediction_context),
             _maybe_detach_ended_current_span(parent_span),
@@ -199,7 +208,7 @@ class MlflowLangchainTracer(BaseCallbackHandler, metaclass=ExceptionSafeAbstract
                 name=span_name,
                 span_type=span_type,
                 parent_span=parent_span,
-                inputs=inputs,
+                inputs=None if defer_inputs else inputs,
                 attributes=serialized_attributes,
                 tags=dependencies_schemas,
             )
@@ -210,16 +219,32 @@ class MlflowLangchainTracer(BaseCallbackHandler, metaclass=ExceptionSafeAbstract
                 if parent_span is None:
                     self._dropped_root_span_parents[str(run_id)] = start_context_span
             else:
-                parent_lc_span = self._get_span_by_run_id(parent_run_id) if parent_run_id else None
-                # A parent dropped by the sampler can't pass anything on.
-                if isinstance(parent_lc_span, NoOpSpan):
-                    parent_lc_span = None
-                attach_deduplication(span, parent_lc_span, inputs)
+                attach_deduplication(span, parent_run_span, inputs)
 
         # Attach the span to the current context to mark it "active"
         token = set_span_in_context(span) if _should_attach_span_to_context.get() else None
         self._run_span_mapping[str(run_id)] = SpanWithToken(span, token)
+
+        # NB: We need to guard this with active trace existence because sometimes LangGraph
+        # execute the callback within an isolated thread where the active trace is not set.
+        if session_id and mlflow.get_current_active_span() is not None:
+            mlflow.update_current_trace(metadata={TraceMetadataKey.TRACE_SESSION: session_id})
+
+        # After the session is set, since only traces of a session drop earlier turns.
+        if defer_inputs and inputs is not None:
+            try:
+                self._set_inputs(span, inputs)
+            except Exception as e:
+                _logger.warning(
+                    f"Failed to set the inputs of span {span_name}: {e}",
+                    exc_info=_logger.isEnabledFor(logging.DEBUG),
+                )
         return span
+
+    def _set_inputs(self, span: LiveSpan, inputs: Any):
+        if deduplication := getattr(span, "_deduplication", None):
+            inputs = deduplication.trim(span, SpanAttributeKey.INPUTS, inputs)
+        span.set_inputs(inputs)
 
     def _get_parent_span(self, parent_run_id) -> LiveSpan | None:
         """
@@ -347,7 +372,7 @@ class MlflowLangchainTracer(BaseCallbackHandler, metaclass=ExceptionSafeAbstract
         try:
             with maybe_set_prediction_context(self._prediction_context):
                 if deduplication := getattr(span, "_deduplication", None):
-                    outputs = deduplication.trim_earlier_turns(span, outputs)
+                    outputs = deduplication.trim_before_end(span, outputs)
                 span.end(
                     outputs=outputs,
                     attributes=attributes,
@@ -450,11 +475,7 @@ class MlflowLangchainTracer(BaseCallbackHandler, metaclass=ExceptionSafeAbstract
             attributes=kwargs,
         )
 
-        if tools := self._extract_tool_definitions(kwargs):
-            set_span_chat_tools(span, tools)
-            if getattr(span, "_deduplication", None):
-                deduplicate_tool_definitions(span, kwargs["invocation_params"])
-
+        self._set_tool_definitions(span, kwargs)
         self._extract_and_set_model_name(span, kwargs)
 
         # Stash audio output format so on_llm_end can reconstruct audio content blocks.
@@ -490,11 +511,7 @@ class MlflowLangchainTracer(BaseCallbackHandler, metaclass=ExceptionSafeAbstract
             attributes=kwargs,
         )
 
-        if tools := self._extract_tool_definitions(kwargs):
-            set_span_chat_tools(span, tools)
-            if getattr(span, "_deduplication", None):
-                deduplicate_tool_definitions(span, kwargs["invocation_params"])
-
+        self._set_tool_definitions(span, kwargs)
         self._extract_and_set_model_name(span, kwargs)
 
     def _extract_and_set_model_name(self, span: LiveSpan, kwargs: dict[str, Any]):
@@ -517,6 +534,15 @@ class MlflowLangchainTracer(BaseCallbackHandler, metaclass=ExceptionSafeAbstract
         elif _type := invocation_params.get("_type"):
             provider = _type.removesuffix("-chat").removeprefix("chat-")
             span.set_attribute(SpanAttributeKey.MODEL_PROVIDER, provider)
+
+    def _set_tool_definitions(self, span: LiveSpan, kwargs: dict[str, Any]):
+        if not (tools := self._extract_tool_definitions(kwargs)):
+            return
+        if getattr(span, "_deduplication", None) and record_tool_definitions_once(
+            span, kwargs["invocation_params"]
+        ):
+            return
+        set_span_chat_tools(span, tools)
 
     def _extract_tool_definitions(self, kwargs: dict[str, Any]) -> list[ChatTool]:
         raw_tools = kwargs.get("invocation_params", {}).get("tools", [])
@@ -699,16 +725,8 @@ class MlflowLangchainTracer(BaseCallbackHandler, metaclass=ExceptionSafeAbstract
             run_id=run_id,
             inputs=inputs,
             attributes=kwargs,
+            session_id=(metadata or {}).get("thread_id"),
         )
-
-        # NB: We need to guard this with active trace existence because sometimes LangGraph
-        # execute the callback within an isolated thread where the active trace is not set.
-        if (
-            metadata is not None
-            and (thread_id := metadata.get("thread_id"))
-            and mlflow.get_current_active_span() is not None
-        ):
-            mlflow.update_current_trace(metadata={TraceMetadataKey.TRACE_SESSION: thread_id})
 
     def on_chain_end(
         self,
@@ -721,7 +739,7 @@ class MlflowLangchainTracer(BaseCallbackHandler, metaclass=ExceptionSafeAbstract
         """Run when chain ends running."""
         chain_span = self._get_span_by_run_id(run_id)
         if inputs:
-            chain_span.set_inputs(inputs)
+            self._set_inputs(chain_span, inputs)
         self._end_span(run_id, chain_span, outputs=outputs)
 
     def on_chain_error(
@@ -735,7 +753,7 @@ class MlflowLangchainTracer(BaseCallbackHandler, metaclass=ExceptionSafeAbstract
         """Run when chain errors."""
         chain_span = self._get_span_by_run_id(run_id)
         if inputs:
-            chain_span.set_inputs(inputs)
+            self._set_inputs(chain_span, inputs)
         chain_span.add_event(SpanEvent.from_exception(error))
         self._end_span(run_id, chain_span, status=SpanStatus(SpanStatusCode.ERROR, str(error)))
 

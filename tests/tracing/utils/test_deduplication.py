@@ -7,12 +7,17 @@ import pytest
 
 import mlflow
 from mlflow.entities import SpanType
+from mlflow.exceptions import MlflowException
+from mlflow.tracing.config import TracingConfig
 from mlflow.tracing.fluent import start_span_no_context
 from mlflow.tracing.utils.deduplication import (
     DeduplicationState,
+    SpanDeduplication,
     _drop_before_new_messages,
+    _drop_earlier_turns,
     _get_message_key,
     _get_new_messages,
+    _map_content,
 )
 
 from tests.tracing.helper import get_traces
@@ -33,12 +38,12 @@ def _reference(owner):
 
 def _start_span(name, state, parent=None, span_type=SpanType.CHAIN, inputs=None):
     span = start_span_no_context(name, span_type=span_type, parent_span=parent, inputs=inputs)
-    span._deduplication = state
+    span._deduplication = SpanDeduplication(state, [])
     return span
 
 
 def test_repeated_content_refers_to_first_span_to_end():
-    state = DeduplicationState("medium", [])
+    state = DeduplicationState("medium")
     inputs = {"messages": [{"role": "user", "content": _LONG}]}
     original_inputs = copy.deepcopy(inputs)
 
@@ -64,7 +69,7 @@ def test_repeated_content_refers_to_first_span_to_end():
     "span_type", [SpanType.CHAT_MODEL, SpanType.LLM, SpanType.TOOL, SpanType.RETRIEVER]
 )
 def test_outputs_read_by_scorers_are_kept(span_type):
-    state = DeduplicationState("medium", [])
+    state = DeduplicationState("medium")
     value = {"content": _LONG}
 
     root = _start_span("root", state)
@@ -83,7 +88,7 @@ def test_outputs_read_by_scorers_are_kept(span_type):
     "content", ["x" * 500, "[Deduplicated: same content as span abc, sha256:123]"]
 )
 def test_short_content_is_kept(content):
-    state = DeduplicationState("medium", [])
+    state = DeduplicationState("medium")
     root = _start_span("root", state)
     for name in ["first", "second"]:
         _start_span(name, state, parent=root, inputs={"content": content}).end()
@@ -93,7 +98,7 @@ def test_short_content_is_kept(content):
 
 
 def test_text_blocks_of_list_content():
-    state = DeduplicationState("medium", [])
+    state = DeduplicationState("medium")
     image = {"type": "image_url", "image_url": {"url": _LONG}}
     blocks = [_LONG, {"type": "text", "text": _LONG}, image]
 
@@ -110,7 +115,7 @@ def test_text_blocks_of_list_content():
 
 
 def test_span_without_repeated_content_is_not_rewritten():
-    state = DeduplicationState("medium", [])
+    state = DeduplicationState("medium")
     span = _start_span("root", state, inputs={"content": _LONG})
 
     with mock.patch.object(span, "set_attribute", wraps=span.set_attribute) as set_attribute:
@@ -139,13 +144,28 @@ def test_span_outside_of_autologging_is_untouched():
         ("user", "hi"),
         ["human", ["hi"]],
         _Message("human", "hi"),
+        {"role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+        {"role": "user", "content": [{"type": "output_text", "text": "hi"}, ""]},
     ],
 )
 def test_message_forms_have_the_same_key(message):
     assert _get_message_key(message) == ("user", ("hi",))
 
 
-@pytest.mark.parametrize("value", ["hi", ["user"], ["hello", "there"], {"name": "tool"}, 1, None])
+@pytest.mark.parametrize(
+    "value",
+    [
+        "hi",
+        ["user"],
+        ["hello", "there"],
+        {"name": "tool"},
+        {"type": "document", "content": "hi"},
+        {"role": "critic", "content": "hi"},
+        _Message("document", "hi"),
+        1,
+        None,
+    ],
+)
 def test_non_messages_have_no_key(value):
     assert _get_message_key(value) is None
 
@@ -167,6 +187,9 @@ def test_non_messages_have_no_key(value):
         ({"question": "hi"}, []),
         ("hi", []),
         (None, []),
+        # Messages without text can't be told apart.
+        ({"messages": [("user", [{"type": "image_url", "image_url": "a"}])]}, []),
+        ({"messages": [("user", "")]}, []),
     ],
 )
 def test_get_new_messages(inputs, expected):
@@ -208,3 +231,35 @@ def test_drop_before_new_messages_requires_the_whole_sequence():
     new_messages = [("user", ("a",)), ("user", ("b",))]
 
     assert _drop_before_new_messages(messages, new_messages) == (messages, 0)
+
+
+def test_get_new_messages_with_text_and_media():
+    blocks = [{"type": "text", "text": "hi"}, {"type": "image_url", "image_url": "a"}]
+
+    assert _get_new_messages({"messages": [("user", blocks)]}) == [("user", ("hi", None))]
+
+
+def test_nothing_is_copied_without_changes():
+    node = {"messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]}
+
+    assert _map_content(node, lambda text: text) is node
+    result, removed_count = _drop_earlier_turns(node, [("user", ("hi",))])
+    assert result is node
+    assert removed_count == 0
+
+
+def test_drop_earlier_turns_does_not_modify_the_value():
+    history = [("user", "a"), ("ai", "b"), ("user", "c")]
+    node = {"state": [{"messages": history}], "other": {"content": "a"}}
+    original = copy.deepcopy(node)
+
+    result, removed_count = _drop_earlier_turns(node, [("user", ("c",))])
+
+    assert result == {"state": [{"messages": [("user", "c")]}], "other": {"content": "a"}}
+    assert removed_count == 2
+    assert node == original
+
+
+def test_tracing_config_rejects_invalid_deduplication():
+    with pytest.raises(MlflowException, match="`deduplication` must be one of"):
+        TracingConfig(deduplication="on")

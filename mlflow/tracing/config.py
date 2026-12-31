@@ -10,6 +10,15 @@ if TYPE_CHECKING:
 DeduplicationMode = Literal["off", "medium", "max"]
 
 
+def _validate_deduplication(mode: str) -> DeduplicationMode:
+    if mode not in get_args(DeduplicationMode):
+        raise MlflowException.invalid_parameter_value(
+            f"`deduplication` must be one of {', '.join(get_args(DeduplicationMode))}, "
+            f"but got {mode!r}."
+        )
+    return mode
+
+
 @dataclass
 class TracingConfig:
     """Configuration for MLflow tracing behavior."""
@@ -23,6 +32,7 @@ class TracingConfig:
 
     def __post_init__(self):
         self.span_processors = validate_span_processors(self.span_processors)
+        _validate_deduplication(self.deduplication)
 
 
 # Global configuration instance for tracing
@@ -87,17 +97,21 @@ def configure(
             LangChain and LangGraph autologging.
 
             - ``"off"``: Spans record their inputs and outputs in full.
-            - ``"medium"``: Within a trace, message content longer than 500 characters is recorded
-              in full in one span, and other spans that repeat it refer to that span by ID. The
-              root span, and the outputs of model, tool and retriever spans, are kept whole. A
-              second copy of the tool definitions is dropped from the invocation parameters. No
-              content is lost from the trace.
+            - ``"medium"``: Within a trace, content longer than 500 characters is recorded in full
+              in one span. Other spans that repeat it record
+              ``[Deduplicated: same content as span <span_id>, sha256:<digest>]`` instead, where
+              the digest is the first 12 characters of the SHA-256 hex digest of the text. This
+              applies to any string stored under a ``content`` key or in its text blocks. The root
+              span, and the outputs of model, tool and retriever spans, are kept whole. A second
+              copy of the tool definitions is dropped from the invocation parameters. No content
+              is lost from the trace.
             - ``"max"``: In addition to ``"medium"``, messages of earlier turns are removed from
               the traces of a session, which is identified by the ``mlflow.trace.session``
               metadata (set from the LangGraph ``thread_id``). This **permanently** drops history
               from later traces: if an earlier trace is sampled out, fails to export or is
               deleted, its messages can't be recovered from the later ones. Traces without a
-              session ID are treated as in ``"medium"``.
+              session ID, and turns whose new messages have no text, are treated as in
+              ``"medium"``.
 
     Returns:
         TracingConfigContext: Context manager for temporary configuration changes.
@@ -143,12 +157,7 @@ def configure(
     # Collect only the arguments that were explicitly provided
     config_updates = {}
     if deduplication is not None:
-        if deduplication not in get_args(DeduplicationMode):
-            raise MlflowException.invalid_parameter_value(
-                f"`deduplication` must be one of {', '.join(get_args(DeduplicationMode))}, "
-                f"but got {deduplication!r}."
-            )
-        config_updates["deduplication"] = deduplication
+        config_updates["deduplication"] = _validate_deduplication(deduplication)
     if span_processors is not None:
         config_updates["span_processors"] = span_processors
 
