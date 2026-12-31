@@ -171,6 +171,44 @@ mlflow.tracing.configure(span_processors=[filter_retrieval_output])
 
 Refer to the [Redacting Sensitive Data Safe](/genai/tracing/observe-with-traces/masking) guide for more details about the hook API and examples.
 
+#### Deduplicating repeated messages in LangChain and LangGraph traces
+
+Autologged agent traces repeat the system prompt and the conversation history in every span and in every turn, so the storage used by a session grows quadratically with its length. The `deduplication` option of <APILink fn="mlflow.tracing.configure">`mlflow.tracing.configure`</APILink> reduces this:
+
+```python
+import mlflow
+
+mlflow.tracing.configure(deduplication="medium")
+```
+
+| Value             | Behavior                                                                                                                             |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `"off"` (default) | Spans record their inputs and outputs in full.                                                                                       |
+| `"medium"`        | Content longer than 500 characters is recorded in full in one span of a trace. Other spans refer to that span by its ID.             |
+| `"max"`           | In addition to `"medium"`, messages of earlier turns are removed from the traces of a session, identified by `mlflow.trace.session`. |
+
+The option only applies to spans created by LangChain and LangGraph autologging; other integrations and manually created spans are unaffected. The mode is fixed for a trace when its first LangChain span starts.
+
+**What is replaced.** Any string longer than 500 characters that is stored under a `content` key, or in the text blocks of such a list, at any depth of a span's inputs and outputs. This covers chat messages, but also, for example, a tool argument named `content`. Messages written as `(role, content)` tuples are not replaced. The root span of a trace, and the outputs of model, tool and retriever spans, are never replaced. A replaced string reads as follows, where the digest is the first 12 characters of the SHA-256 hex digest of the original text:
+
+```text
+[Deduplicated: same content as span <span_id>, sha256:<digest>]
+```
+
+Span processors run before the replacement, so they see the text rather than references. Code that reads the exported trace, such as a custom scorer, sees the references.
+
+**What `"max"` removes.** A trace holds only what its turn added to the conversation. Earlier turns are removed before span processors run, so processors don't see them either. The `mlflow.spanRemovedMessageCount` span attribute holds the number of messages removed from the span's inputs and outputs combined. Nothing is removed, as in `"medium"`, in these cases:
+
+- The trace has no session ID (set from the LangGraph `thread_id`).
+- None of the turn's new messages has text, for example an image alone.
+- A run is started inside another one without receiving its callbacks, such as a subagent invoked from a tool outside the context of the calling run.
+
+:::warning
+
+`"max"` permanently drops history from later traces. If an earlier trace of a session is sampled out, fails to export or is deleted, its messages can't be recovered from the later ones. An earlier turn is recognized by its position, so other messages that a prompt places before the question and its history, such as few-shot examples written as user and assistant messages, are removed too. A span that only holds earlier turns, such as that of a helper model call, is also trimmed if one of them repeats the text of the current message. Use `"medium"` if each trace must be understandable on its own.
+
+:::
+
 ### Q. Can I log traces to different experiments from a single application?
 
 Yes, you can log traces to different experiments from a single application. By default, MLflow logs traces to the current active experiment set via either the `mlflow.set_experiment` API or the `MLFLOW_EXPERIMENT_ID` environment variable.

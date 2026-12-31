@@ -5,7 +5,7 @@ import json
 import logging
 from dataclasses import dataclass
 from functools import cached_property
-from typing import Any, NoReturn, Union
+from typing import TYPE_CHECKING, Any, NoReturn, Union
 
 from opentelemetry.proto.resource.v1.resource_pb2 import Resource as OTelProtoResource
 from opentelemetry.proto.trace.v1.trace_pb2 import Span as OTelProtoSpan
@@ -55,6 +55,9 @@ from mlflow.tracing.utils.otlp import (
 )
 from mlflow.tracing.utils.processor import apply_span_processors
 
+if TYPE_CHECKING:
+    from mlflow.tracing.utils.deduplication import SpanDeduplication
+
 _logger = logging.getLogger(__name__)
 
 # Inline base64 counts toward the trace ingest limit of 10 MiB per request. Capping each span's
@@ -73,6 +76,9 @@ class _InlineMediaBudget:
     kept_count: int = 0
     dropped_count: int = 0
 
+
+# Start of what replaces media that doesn't fit in a span's inline media budget.
+_MEDIA_NOT_STORED_PREFIX = "[Attachment not stored: "
 
 # Document formats accepted by the Bedrock Converse API.
 _BEDROCK_DOCUMENT_CONTENT_TYPES = {
@@ -910,6 +916,8 @@ class LiveSpan(Span):
         self._active_inline_media_budget: _InlineMediaBudget | None = None
         # Unity Catalog Volumes that references in each attribute key (inputs, outputs) point to.
         self._referenced_volumes: dict[str, set[str]] = {}
+        # Set on autologged spans that deduplicate their content.
+        self._deduplication: "SpanDeduplication | None" = None
         self._attributes = _SpanAttributesRegistry(otel_span)
         self._attributes.set(SpanAttributeKey.REQUEST_ID, trace_id)
         self._attributes.set(SpanAttributeKey.SPAN_TYPE, span_type)
@@ -1041,12 +1049,17 @@ class LiveSpan(Span):
                         key.removeprefix(TraceMetadataKey.REFERENCED_VOLUME_PREFIX)
                     )
 
-    def _apply_uc_inline_media_budget(self, attr_key: str):
+    def _apply_uc_inline_media_budget(self, attr_key: str, keeps_placeholders: bool = False):
         """Keep a Unity Catalog span's inline media within the span's inline media budget.
 
         Items are kept in order while they fit in what's left of the budget; each one that
         doesn't fit is replaced with a placeholder, and later items are still considered.
         Inputs and outputs share one budget per span.
+
+        Args:
+            attr_key: The attribute to apply the budget to.
+            keeps_placeholders: Whether the value is what was recorded before with parts removed,
+                so that the placeholders in it still count as dropped media.
         """
         if not self._is_recording():
             return
@@ -1064,6 +1077,9 @@ class LiveSpan(Span):
                 self._active_inline_media_budget = None
             if processed != serialized:
                 self.set_attribute(attr_key, processed)
+        if keeps_placeholders:
+            recorded = self._span.attributes.get(attr_key, "")
+            budget.dropped_count += recorded.count(_MEDIA_NOT_STORED_PREFIX)
         if budget.kept_count or budget.dropped_count:
             self._inline_media[attr_key] = budget
         self._update_trace_inline_media_counts(previous, budget)
@@ -1094,7 +1110,7 @@ class LiveSpan(Span):
                 "request size limit."
             )
         return (
-            f"[Attachment not stored: {attachment.content_type}, {_format_size(size)} doesn't "
+            f"{_MEDIA_NOT_STORED_PREFIX}{attachment.content_type}, {_format_size(size)} doesn't "
             f"fit in this span's {_format_size(_UC_INLINE_MEDIA_BUDGET_BYTES)} inline media "
             "budget]"
         )
@@ -1647,6 +1663,10 @@ class LiveSpan(Span):
 
             # Apply span processors
             apply_span_processors(self)
+
+            # After the processors, so that masked content is what gets compared and recorded.
+            if self._deduplication:
+                self._deduplication.reference_repeated_content(self)
 
             self._span.end(end_time=end_time_ns)
 
